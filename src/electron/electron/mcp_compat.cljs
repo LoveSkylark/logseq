@@ -365,11 +365,30 @@
             _ (when-let [error (and result (aget result "error"))]
                 (throw (js/Error. (str error))))
             entities (js->clj result :keywordize-keys true)]
+      (when-not (or (nil? entities) (sequential? entities))
+        (throw (js/Error. "Title holder lookup returned an invalid result")))
       (title-availability-result title entities))))
+
+(defn- <creation-title-occupancy
+  [api-fn args]
+  (let [title (aget args "title")
+        query "[:find [(pull ?page [:block/uuid :block/title :block/name :db/ident :logseq.property/deleted-at {:block/tags [:db/ident]}]) ...] :in $ ?name :where [?page :block/name ?name]]"]
+    (p/let [occupancy (<title-occupancy api-fn args)
+            result (api-fn "logseq.DB.datascriptQuery" [query (common-util/page-name-sanity-lc title)])
+            _ (when-let [error (and result (aget result "error"))]
+                (throw (js/Error. (str error))))
+            pages (query-result-rows result)
+            _ (when-not (and (or (nil? pages) (sequential? pages))
+                             (every? #(and (map? %) (string? (:uuid %))) pages))
+                (throw (js/Error. "Canonical page-name lookup returned an invalid result")))
+            known (set (map :uuid (:held_by occupancy)))
+            extra (:held_by (title-availability-result title pages))
+            holders (into (:held_by occupancy) (remove #(contains? known (:uuid %)) extra))]
+      (assoc occupancy :available (empty? holders) :held_by holders))))
 
 (defn is-title-available
   [api-fn args]
-  (p/let [occupancy (<title-occupancy api-fn args)]
+  (p/let [occupancy (<creation-title-occupancy api-fn args)]
     (cond-> occupancy
       (recycled-title-holders? (:held_by occupancy))
       (assoc :available true :recycled true
@@ -1167,6 +1186,8 @@
         query "[:find (pull ?entity [:db/id :block/uuid :block/name :block/title {:block/parent [:db/id :block/uuid]} {:block/page [:db/id]}]) . :in $ ?uuid :where [?entity :block/uuid ?uuid]]"]
     (when-not (seq uuids)
       (throw (js/Error. "block_uuids must be a non-empty list")))
+    (when (and all-or-nothing? (> (count uuids) 50))
+      (throw (js/Error. "all_or_nothing supports at most 50 blocks; nothing was moved")))
     (doseq [uuid (conj uuids target-uuid)] (uuid-query-input uuid))
     (when-not (= (count uuids) (count (set uuids)))
       (throw (js/Error. "block_uuids contains duplicate UUIDs")))
@@ -1498,31 +1519,36 @@
                                  :else (recur (get by-id parent-id) (conj seen id))))))
               protected (filterv protected? blocks)
               content (filterv #(not (protected? %)) blocks)
+              content-ids (set (map :id content))
+              nested-values? (some #(contains? content-ids (entity-ref-id (:parent %))) protected)
               roots (filterv #(= (:id page) (entity-ref-id (:parent %))) content)
               metadata (fn [entity]
                          (dissoc entity :updated-at :block/updated-at :tx-id
                                  :logseq.property/updated-at (keyword ":logseq.property/updated-at")))]
           (doseq [block blocks] (uuid-query-input (:uuid block)))
-          (letfn [(clear-roots [remaining outcomes]
-                    (if-let [root (first remaining)]
-                      (p/let [result (remove-block api-fn #js {"block_uuid" (:uuid root) "verbose" true})]
-                        (if (:verified result)
-                          (clear-roots (rest remaining) (conj outcomes result))
-                          {:outcomes (conj outcomes result) :failure (:diagnostic result)}))
-                      (p/resolved {:outcomes outcomes})))]
-            (p/let [outcome (clear-roots roots [])
-                    after (page-mutation-context api-fn page-uuid)
-                    expected-ids (set (map :uuid protected))
-                    actual-ids (set (map :uuid (:blocks after)))
-                    verified? (and (nil? (:failure outcome)) (= expected-ids actual-ids)
-                                   (= (metadata page) (metadata (:page after))))]
-              (cond-> {:verified verified? :verified_entities [(:page after)]
-                       :previous_count (count content) :preserved_property_blocks (count protected)
-                       :observed_entities (:blocks after)
-                       :diagnostic (or (:failure outcome)
-                                       (if verified? "Content cleared; page metadata and property-value subtrees are preserved."
-                                           "Clear did not verify; inspect the remaining blocks and page metadata."))}
-                (or verbose? (not verified?)) (assoc :previous_entities (into [page] content))))))))))
+          (if nested-values?
+            {:verified false :previous_entities (into [page] blocks)
+             :diagnostic "Content contains property-value subtrees; nothing was cleared."}
+            (letfn [(clear-roots [remaining outcomes]
+                      (if-let [root (first remaining)]
+                        (p/let [result (remove-block api-fn #js {"block_uuid" (:uuid root) "verbose" true})]
+                          (if (:verified result)
+                            (clear-roots (rest remaining) (conj outcomes result))
+                            {:outcomes (conj outcomes result) :failure (:diagnostic result)}))
+                        (p/resolved {:outcomes outcomes})))]
+              (p/let [outcome (clear-roots roots [])
+                      after (page-mutation-context api-fn page-uuid)
+                      expected-ids (set (map :uuid protected))
+                      actual-ids (set (map :uuid (:blocks after)))
+                      verified? (and (nil? (:failure outcome)) (= expected-ids actual-ids)
+                                     (= (metadata page) (metadata (:page after))))]
+                (cond-> {:verified verified? :verified_entities [(:page after)]
+                         :previous_count (count content) :preserved_property_blocks (count protected)
+                         :observed_entities (:blocks after)
+                         :diagnostic (or (:failure outcome)
+                                         (if verified? "Content cleared; page metadata and property-value subtrees are preserved."
+                                             "Clear did not verify; inspect the remaining blocks and page metadata."))}
+                  (or verbose? (not verified?)) (assoc :previous_entities (into [page] content)))))))))))
 
 (defn parse-outline
   [text]
@@ -1704,7 +1730,7 @@
                 (if (:failure outcome)
                   {:availability availability :archived-pages archived :failure (:failure outcome)}
                   (archive-holders (rest remaining) (conj archived outcome))))
-              (-> (p/let [current (<title-occupancy api-fn #js {:title (:title availability)})]
+              (-> (p/let [current (<creation-title-occupancy api-fn #js {:title (:title availability)})]
                     {:availability current :archived-pages archived})
                   (p/catch (fn [error]
                              {:availability availability :archived-pages archived
@@ -1719,7 +1745,7 @@
         verbose? (not (false? (aget args "verbose")))]
     (when-not (and (string? title) (not (string/blank? title)))
       (throw (js/Error. "Expected a non-empty title")))
-    (p/let [initial (<title-occupancy api-fn #js {"title" title})
+    (p/let [initial (<creation-title-occupancy api-fn #js {"title" title})
             recycled-only? (recycled-title-holders? (:held_by initial))
             release (when (and (not dry-run?) recycled-only?)
                       (<release-recycled-title api-fn initial))
@@ -1963,7 +1989,8 @@
               (seq (:aliases holder))
               (assoc base :verified false :diagnostic "The holder is in an alias relation; nothing was renamed.")
 
-              (some #(not (string/blank? (:title %))) (:blocks holder))
+              (some #(or (not (string/blank? (:title %))) (:link %) (:block/link %))
+                    (:blocks holder))
               (assoc base :verified false :diagnostic "The holder has content; merging is a caller decision.")
 
               :else
@@ -1989,6 +2016,7 @@
         value-js (aget args "value")
         value (js->clj value-js :keywordize-keys true)
         options (or (aget args "options") #js {})
+        reset? (true? (aget options "reset"))
         verbose? (not (false? (aget args "verbose")))]
     (when-not (and (string? target-uuid)
                    (re-matches common-util/exactly-uuid-pattern target-uuid))
@@ -2019,7 +2047,7 @@
                 many? (= "many" (last (string/split (string/replace-first (str cardinality) #"^:" "") #"/")))
                 previous-value (property-entity-value target ident)]
             (p/let [previous-values (resolve-property-values api-fn previous-value)]
-              (if (and many? (some #(= value-id %) previous-values))
+              (if (and many? (not reset?) (some #(= value-id %) previous-values))
                 (let [diagnostic (str ident " already holds this value and is cardinality-many; writing again would add a duplicate rather than replace it, so nothing was sent.")]
                   (if verbose?
                     {:response nil :verified_state target :recovered_after_timeout false
@@ -2041,6 +2069,9 @@
                       (if (some? (property-entity-value current ident))
                         (throw (js/Error. (str "Property " ident " was set but its stored value does not match the requested value")))
                         (throw (js/Error. (str "Property " ident " was not set on the target")))))
+                    (when (and many? reset? (not (sequential? value))
+                               (not= 1 (count (held-property-values (property-entity-value current ident)))))
+                      (throw (js/Error. (str "Property " ident " reset retained unexpected values"))))
                     (if verbose?
                       {:response (js->clj response :keywordize-keys true)
                        :verified_state current :recovered_after_timeout false
@@ -2385,7 +2416,7 @@
                           ["[:find ?page (count ?block) :in $ [?page ...] :where [?block :block/page ?page]]"
                            ids])
               empty (api-fn "logseq.DB.datascriptQuery"
-                            ["[:find ?page (count ?block) :in $ [?page ...] :where [?block :block/page ?page] [?block :block/title \"\"]]"
+                            ["[:find ?page (count ?block) :in $ [?page ...] :where [?block :block/page ?page] [?block :block/title \"\"] (not [?block :block/link _])]"
                              ids])
               refs (api-fn "logseq.DB.datascriptQuery"
                            ["[:find ?target (count ?holder) :in $ [?target ...] :where [?holder :block/refs ?target]]"

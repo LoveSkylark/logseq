@@ -1739,6 +1739,85 @@
             (js/queueMicrotask done))
           (p/catch (fn [error] (is false (.-message error)) (js/queueMicrotask done)))))))
 
+(deftest case-variant-create-and-replace-import-refuse-existing-page
+  (let [{:keys [page-uuid conn api calls]} (page-fixture)
+        wrapped-api (fn [method args]
+                      (if (= method "logseq.DB.createPage")
+                        (do (swap! calls conj [method args]) #js {:uuid page-uuid})
+                        (api method args)))]
+    (async done
+      (-> (p/let [availability (mcp-compat/is-title-available wrapped-api #js {:title "FIXTURE"})
+                  created (mcp-compat/create-page wrapped-api #js {:title "FIXTURE"})
+                  imported (mcp-compat/import-page wrapped-api #js {:target "FIXTURE"
+                                                                    :markdown "- Replacement"
+                                                                    :replace true})]
+            (is (false? (:available availability)))
+            (is (= page-uuid (get-in availability [:held_by 0 :uuid])))
+            (is (= "conflict" (:status created)))
+            (is (= "conflict" (:status imported)))
+            (is (false? (:created_page imported)))
+            (is (= "Content" (:block/title (d/entity @conn 161))))
+            (is (not-any? #(contains? #{"logseq.DB.createPage" "logseq.DB.removeBlock"
+                                        "logseq.DB.insertBatchBlock"} (first %)) @calls)))
+          (p/catch (fn [error] (is false (.-message error))))
+          (p/finally done)))))
+
+(deftest case-variant-recycled-page-is-archived-before-creation
+  (let [{:keys [page-uuid conn api]} (page-fixture)]
+    (d/transact! conn [{:db/id 160 :logseq.property/deleted-at 1}])
+    (async done
+      (-> (p/let [availability (mcp-compat/is-title-available api #js {:title "FIXTURE"})
+                  created (mcp-compat/create-page api #js {:title "FIXTURE"})]
+            (is (true? (:available availability)))
+            (is (true? (:recycled availability)))
+            (is (true? (:verified created)))
+            (is (not= page-uuid (get-in created [:verified_entities 0 :uuid])))
+            (is (= (str "Fixture (" page-uuid ")") (:block/title (d/entity @conn 160))))
+            (is (= "Content" (:block/title (d/entity @conn 161)))))
+          (p/catch (fn [error] (is false (.-message error))))
+          (p/finally done)))))
+
+(deftest case-variant-live-holder-prevents-recycled-title-archiving
+  (let [{:keys [conn api calls]} (page-fixture)]
+    (d/transact! conn [{:db/id 160 :logseq.property/deleted-at 1}
+                       {:db/id 162 :block/uuid (uuid "00000000-0000-4000-8000-000000000162")
+                        :block/name "fixture" :block/title "FIXTURE" :block/tags [158]}])
+    (async done
+      (-> (p/let [result (mcp-compat/create-page api #js {:title "Fixture"})]
+            (is (= "conflict" (:status result)))
+            (is (= 2 (count (:held_by result))))
+            (is (= "Fixture" (:block/title (d/entity @conn 160))))
+            (is (not-any? #(contains? #{"logseq.DB.renamePage" "logseq.DB.createPage"} (first %)) @calls)))
+          (p/catch (fn [error] (is false (.-message error))))
+          (p/finally done)))))
+
+(deftest case-variant-non-page-name-blocks-creation
+  (let [{:keys [conn api calls]} (page-fixture)]
+    (d/transact! conn [{:db/id 162 :block/uuid (uuid "00000000-0000-4000-8000-000000000162")
+                        :block/name "tag title" :block/title "Tag title" :block/tags [159]}])
+    (async done
+      (-> (p/let [result (mcp-compat/create-page api #js {:title "TAG TITLE"})]
+            (is (= "conflict" (:status result)))
+            (is (= "tag" (get-in result [:held_by 0 :kind])))
+            (is (not-any? #(= "logseq.DB.createPage" (first %)) @calls)))
+          (p/catch (fn [error] (is false (.-message error))))
+          (p/finally done)))))
+
+(deftest create-page-rejects-invalid-name-lookup-before-writing
+  (let [calls (atom [])
+        api (fn [method args]
+              (swap! calls conj [method args])
+              (case method
+                "logseq.DB.getTitleHolders" #js []
+                "logseq.DB.datascriptQuery" #js {:unexpected "invalid"}))]
+    (async done
+      (-> (mcp-compat/create-page api #js {:title "Missing"})
+          (p/then (fn [_] (is false "Invalid name lookup must reject")))
+          (p/catch (fn [error]
+                     (is (string/includes? (.-message error) "invalid result"))
+                     (is (not-any? #(= "logseq.DB.createPage" (first %)) @calls))))
+          (p/finally done)))))
+
 (deftest page-recycling-and-archiving-reject-block-loss
   (async done
     (-> (p/let [_ (p/all
@@ -1875,6 +1954,21 @@
                          (done)))
                (p/catch (fn [error] (is false (.-message error)) (done)))))))
 
+(deftest clear-page-refuses-content-containing-protected-property-values
+  (let [{:keys [page-uuid conn api calls]} (page-fixture)
+        value-uuid "00000000-0000-4000-8000-000000000163"]
+    (d/transact! conn [{:db/id 163 :block/uuid (uuid value-uuid) :block/title "Property value"
+                        :block/parent 161 :block/parent+ [160 161] :block/page 160
+                        :logseq.property/created-from-property 157}])
+    (async done
+      (-> (p/let [result (mcp-compat/clear-page api #js {:page_uuid page-uuid})]
+            (is (false? (:verified result)))
+            (is (some? (d/entity @conn 161)))
+            (is (some? (d/entity @conn [:block/uuid (uuid value-uuid)])))
+            (is (not-any? #(= "logseq.DB.removeBlock" (first %)) @calls)))
+          (p/catch (fn [error] (is false (.-message error))))
+          (p/finally done)))))
+
 (deftest clear-page-refuses-nested-pages-before-writing
   (let [{:keys [page-uuid conn api calls]} (page-fixture)]
     (d/transact! conn [{:db/id 164 :block/uuid (uuid "00000000-0000-4000-8000-000000000164")
@@ -1924,6 +2018,22 @@
                          (is (= "Wanted" (:block/title (d/entity @conn 160))))
                          (done)))
                (p/catch (fn [error] (is false (.-message error)) (done)))))))
+
+(deftest retitle-over-duplicate-refuses-embed-only-holder
+  (let [{:keys [page-uuid conn api calls]} (page-fixture)
+        holder-uuid "00000000-0000-4000-8000-000000000165"]
+    (d/transact! conn [{:db/id 165 :block/uuid (uuid holder-uuid) :block/name "wanted"
+                        :block/title "Wanted" :block/tags [158]}
+                       {:db/id 166 :block/uuid (uuid "00000000-0000-4000-8000-000000000166")
+                        :block/title "" :block/parent 165 :block/parent+ [165]
+                        :block/page 165 :block/link 160}])
+    (async done
+      (-> (p/let [result (mcp-compat/retitle-over-duplicate api #js {:from_uuid page-uuid :to_title "Wanted"})]
+            (is (false? (:verified result)))
+            (is (= "Wanted" (:block/title (d/entity @conn 165))))
+            (is (not-any? #(= "logseq.DB.renamePage" (first %)) @calls)))
+          (p/catch (fn [error] (is false (.-message error))))
+          (p/finally done)))))
 
 (deftest retitle-over-duplicate-reports-how-to-undo-a-partial-rename
   (let [{:keys [page-uuid conn api]} (page-fixture)
@@ -2462,6 +2572,27 @@
               :parent {:id 110 :uuid (:root_uuid fixture)} :page {:id 90}}))
     (assoc fixture :uuids uuids)))
 
+(deftest move-blocks-rejects-oversized-all-or-nothing-before-writing
+  (let [{:keys [root_uuid uuids api calls entities]} (batch-fixture)
+        additional (mapv #(str "00000000-0000-4000-8000-" (.padStart (str %) 12 "0")) (range 200 248))
+        _ (doseq [[uuid id] (map vector additional (range 200 248))]
+            (swap! entities assoc uuid
+                   {:id id :uuid uuid :title (str id) :order (str id)
+                    :parent {:id 110 :uuid root_uuid} :page {:id 90}}))
+        before @entities
+        selected (into uuids additional)]
+    (async done
+      (-> (p/then (p/resolved nil)
+                  (fn [_] (mcp-compat/move-blocks api #js {:block_uuids (clj->js selected)
+                                                           :target_uuid root_uuid :placement "after"
+                                                           :all_or_nothing true})))
+          (p/then (fn [_] (is false "Oversized all-or-nothing move must be rejected")))
+          (p/catch (fn [error]
+                     (is (string/includes? (.-message error) "50"))
+                     (is (empty? @calls))
+                     (is (= before @entities))))
+          (p/finally done)))))
+
 (deftest move-blocks-chains-moves-in-supplied-order
   (let [{:keys [root_uuid uuids api calls]} (batch-fixture)]
     (async done
@@ -2687,6 +2818,7 @@
                  "logseq.DB.search" #js {:blocks #js [#js {:uuid "literal" :title "Found teh here"}
                                                       #js {:uuid "fuzzy" :title "Nested child"}]}
                  "logseq.DB.getTitleHolders" #js [#js {:uuid "existing-page" :title "Taken" :name "taken"}]
+                 "logseq.DB.datascriptQuery" #js []
                  (throw (js/Error. (str "Unexpected API call: " method))))))
         server (mcp-server/create-mcp-api-server api)
         client (Client. #js {:name "MCP regression test" :version "1"})
@@ -2945,6 +3077,7 @@
                 "logseq.DB.datascriptQuery"
                 (let [query (first args)]
                   (cond
+                    (string/includes? query "[?page :block/name ?name]") []
                     (string/includes? query "where [?entity :block/title ?title]") []
                     (string/includes? query "?class :db/ident :logseq.class/Page")
                     {:id 81 :uuid page-uuid :name "fresh test page" :title title}
@@ -2981,7 +3114,7 @@
                          (done)))
                (p/catch (fn [error]
                           (is (string/includes? (.-message error) "page creation denied"))
-                          (is (= ["logseq.DB.getTitleHolders" "logseq.DB.createPage"]
+                          (is (= ["logseq.DB.getTitleHolders" "logseq.DB.datascriptQuery" "logseq.DB.createPage"]
                                  (mapv first @calls)))
                           (done)))))))
 
@@ -3097,7 +3230,9 @@
     (async done
            (-> (mcp-compat/is-title-available api #js {"title" title})
                (p/then (fn [result]
-                         (is (= [["logseq.DB.getTitleHolders" [title]]] @calls))
+                         (is (= ["logseq.DB.getTitleHolders" "logseq.DB.datascriptQuery"]
+                                (mapv first @calls)))
+                         (is (= "inbox" (second (second (second @calls)))))
                          (is (false? (:available result)))
                          (is (= "page" (get-in result [:held_by 0 :kind])))
                          (js/queueMicrotask done)))
@@ -3817,6 +3952,33 @@
                        (is (= 0 (:refs (by-title "Newest")))))
                      (done))))))
 
+(deftest journal-and-duplicate-counts-treat-embeds-as-content
+  (let [{:keys [conn api]} (page-fixture)
+        wrapped-api (fn [method args]
+                      (case method
+                        "logseq.DB.getJournalCandidates"
+                        #js [#js {:id 160 :title "Fixture" :journal-day 20260101}]
+                        "logseq.DB.getTitleInventory"
+                        #js [#js {:id 160 :uuid "00000000-0000-4000-8000-000000000160" :title "Fixture"}
+                             #js {:id 164 :uuid "00000000-0000-4000-8000-000000000164" :title "Fixture"}]
+                        (api method args)))]
+    (d/transact! conn [{:db/id 161 :block/title "" :block/link 162}
+                       {:db/id 162 :block/uuid (uuid "00000000-0000-4000-8000-000000000162")
+                        :block/title "Embed target"}
+                       {:db/id 163 :block/uuid (uuid "00000000-0000-4000-8000-000000000163")
+                        :block/title "" :block/parent 160 :block/parent+ [160] :block/page 160}
+                       {:db/id 164 :block/uuid (uuid "00000000-0000-4000-8000-000000000164")
+                        :block/name "fixture-duplicate" :block/title "Fixture" :block/tags [158]}
+                       {:db/id 165 :block/uuid (uuid "00000000-0000-4000-8000-000000000165")
+                        :block/title "Other content" :block/parent 164 :block/parent+ [164] :block/page 164}])
+    (async done
+      (-> (p/let [journals (mcp-compat/list-journals wrapped-api #js {:with_counts true})
+                  duplicates (mcp-compat/find-duplicate-titles wrapped-api #js {:normalize "exact"})]
+            (is (= 1 (get-in journals [:journals 0 :content_blocks])))
+            (is (= "genuine_split" (get-in duplicates [:groups 0 :classification]))))
+          (p/catch (fn [error] (is false (.-message error))))
+          (p/finally done)))))
+
 (deftest list-journals-counted-limit-reports-truncation
   (let [calls (atom [])
         journals #js [#js {"id" 1 "title" "Oldest" "journal-day" 20240101}
@@ -4466,6 +4628,49 @@
                (p/catch (fn [error]
                           (is false (str error))
                           (done)))))))
+
+(deftest add-property-reset-replaces-existing-many-values
+  (let [target-uuid "00000000-0000-4000-8000-000000000023"
+        ident ":plugin.property._test_plugin/Labels"
+        values (atom ["alpha" "beta"])
+        calls (atom [])
+        api (fn [method args]
+              (swap! calls conj [method args])
+              (case method
+                "logseq.DB.upsertBlockProperty" (do (reset! values [(nth args 2)]) nil)
+                "logseq.DB.datascriptQuery"
+                (if (string/includes? (first args) "db/ident")
+                  #js {":logseq.property/type" "default" ":db/cardinality" "db.cardinality/many"}
+                  #js {"id" 10 "uuid" target-uuid
+                       ":plugin.property._test_plugin/Labels" (clj->js @values)})))]
+    (async done
+      (-> (p/let [result (mcp-compat/add-property api #js {:target_uuid target-uuid
+                                                           :property_ident ident :value "alpha"
+                                                           :options #js {:reset true}})]
+            (is (true? (:verified result)))
+            (is (= ["alpha"] @values))
+            (is (some #(= "logseq.DB.upsertBlockProperty" (first %)) @calls)))
+          (p/catch (fn [error] (is false (.-message error))))
+          (p/finally done)))))
+
+(deftest add-property-reset-rejects-retained-values
+  (let [target-uuid "00000000-0000-4000-8000-000000000023"
+        ident ":plugin.property._test_plugin/Labels"
+        api (fn [method args]
+              (case method
+                "logseq.DB.upsertBlockProperty" nil
+                "logseq.DB.datascriptQuery"
+                (if (string/includes? (first args) "db/ident")
+                  #js {":logseq.property/type" "default" ":db/cardinality" "db.cardinality/many"}
+                  #js {"id" 10 "uuid" target-uuid
+                       ":plugin.property._test_plugin/Labels" #js ["alpha" "beta"]})))]
+    (async done
+      (-> (mcp-compat/add-property api #js {:target_uuid target-uuid
+                                           :property_ident ident :value "alpha"
+                                           :options #js {:reset true}})
+          (p/then (fn [_] (is false "Reset must not verify while old values remain")))
+          (p/catch (fn [error] (is (string/includes? (.-message error) "retained unexpected values"))))
+          (p/finally done)))))
 
 (deftest creat-tag-verifies-the-generated-identity
   (let [calls (atom [])

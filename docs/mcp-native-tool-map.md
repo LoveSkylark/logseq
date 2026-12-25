@@ -33,7 +33,7 @@ revision `2026-11-11.1`.
   text/structural filters, selected fields, cursor pagination and exact counts.
   Limits cap output and filter complexity, not DB execution time or scan work.
   See [examples and limits](#structured-entity-search).
-- An exact title held by a live or non-page entity makes `createPage` return a no-write structured conflict with
+- A canonical-name or exact-title collision held by a live or non-page entity makes `createPage` return a no-write structured conflict with
   `status`, `created: false`, `verified: false`, and `held_by`, not MCP `isError`.
   `importPage` propagates creation conflicts without inserting content.
   When only recycled pages hold the requested title, `createPage` renames each
@@ -48,11 +48,8 @@ revision `2026-11-11.1`.
   actual title vacancy. Occupied archive
   titles or failed verification stop creation; successful prior renames are
   reported in `archived_pages` and must not be blindly repeated.
-- Title preflight uses exact stored-title matching, not canonical page-name
-  resolution. A case-variant of a live title can be reported available by
-  `isTitleAvailable`, then resolve to the existing page in `createPage` with
-  `verified: true` and no write. This is a collision-reporting discrepancy;
-  the existing page must not be mistaken for a newly created page.
+- Title preflight checks canonical page names as well as exact stored titles.
+  Case variants of live pages are unavailable and return a no-write conflict.
 - Heading batches explicitly pass the existing `logseq.property/heading`
   property through `insertBatchBlock`; verification still checks heading,
   title, UUID, parent, page and inventory. Import verification allows at most
@@ -121,7 +118,7 @@ revision `2026-11-11.1`.
 | `getContentCapabilities` | none; DB-only, no graph-type argument | known built-in formats plus bounded plugin descriptions, status, repository hints, command labels and renderer keys; MCP adds supported/partial/unknown creation guidance, separate from rendering; discovery does not run visual probes | `logseq.DB.getContentCapabilities` uses the application's existing plugin metadata, command and renderer registries | other enabled plugin features |
 | `getPage` | page name | full page with child blocks | `logseq.DB.getPageData` | None |
 | `getPageUUID` | title | title-to-UUID lookup | fixed read-only queries through `logseq.DB.datascriptQuery` | None |
-| `isTitleAvailable` | title | exact live page/tag matches are unavailable; recycled-page-only matches are reusable; case variants can incorrectly appear available because lookup is exact-title-only | `logseq.DB.getTitleHolders`; preserves `held_by`, returning `available: true` and `recycled: true` for recycled-page-only collisions | None |
+| `isTitleAvailable` | title | canonical-name and exact-title matches are unavailable when held by live or non-page entities; recycled-page-only matches are reusable | `logseq.DB.getTitleHolders` plus canonical-name query; preserves `held_by`, returning `available: true` and `recycled: true` for recycled-page-only collisions | None |
 | `findDuplicateTitles` | `normalize`, `include_recycled` | Page/Tag title inventory, normalization, grouping, usage/alias queries and ranking | `logseq.DB.getTitleInventory` plus `datascriptQuery` | same-case duplicate-title fixture |
 | `getGraphHealth` | `sample_limit?`, `checks?`, `page_uuids?` | five default observations plus four opt-in audits, bounded examples, no writes or atomic snapshot | `getTitleInventory`, `getOrphanTags`, `getOrphanProperties`, `findEntities`; optional `getPageStats`, `getPageBlockUUIDs`, `listRecycled`, `getBacklinks`, `getClosedValues`, `getPropertyUsers`, all through `logseq.DB` | Live Desktop validation |
 | `inspectPage` | page UUID, `detail` | page plus selected blocks, tags, properties, or declarations; retains the detail envelope and query-shaped entity keys | `logseq.DB.inspectPage` | None |
@@ -441,11 +438,11 @@ the full/terse response behavior. Batch writes remain non-atomic.
 |---|---|---|---|---|
 | `importPage` | target, markdown/list, replace, dry-run | inserts nested outlines with preserved heading levels, stripped titles, parent chains and UUIDs; verifies expected/observed imported-block counts separately from the allowed empty seed | `logseq.DB.createPage` + `insertBatchBlock` (and `removeBlock` for replace), plus read-back queries | None |
 | `repairLinks` | optional page, creation acknowledgements/caps | dry runs do not write; rewrites existing targets; each missing-target kind requires its creation acknowledgement and sufficient caps; unresolved/ambiguous placeholders remain unchanged | `logseq.DB.updateBlock` + `createPage`/`createTag` | refusal when a creation cap is too low |
-| `createPage` | title, dry-run, verbose | exact live/non-page title collisions return a no-write conflict; recycled-only holders are archived with identity/content preserved; case variants can return an existing page as verified without creating one; dry runs do not write | `logseq.DB.getTitleHolders` + `renamePage` + `createPage` | None |
+| `createPage` | title, dry-run, verbose | canonical-name and exact-title live/non-page collisions return a no-write conflict; recycled-only holders are archived with identity/content preserved; dry runs do not write | `logseq.DB.getTitleHolders` + canonical-name query + `renamePage` + `createPage` | None |
 | `renamePage` | page UUID, title, verbose | renames the same UUID with read-back; title collisions and recycled pages are refused without changes | `logseq.DB.renamePage` | None |
 | `retitleOverDuplicate` | source UUID, title, suffix | parks an eligible empty page and renames the source by UUID; content-bearing/non-page/alias holders are refused without renaming; inbound links do not block parking and stay with the parked holder UUID; reports partial progress | two `logseq.DB.renamePage` calls | same-case multi-holder fixture |
 | `deletePage` | UUID, reference/alias acknowledgements | built-in views do not block deletion; alias relations require alias-loss acknowledgement, real links separately require reference-rewrite acknowledgement; refusals write nothing; recycling preserves title/UUID/blocks | `logseq.DB.deletePage` plus reference/inventory queries | None |
-| `clearPage` | page UUID, verbose | removes outline content while preserving the page entity and metadata/property subtrees; refuses nested pages and verifies absence | DB queries + `logseq.DB.removeBlock` | None |
+| `clearPage` | page UUID, verbose | removes outline content while preserving the page entity and metadata/property subtrees; refuses nested pages or protected values inside content before writing | DB queries + `logseq.DB.removeBlock` | None |
 | `createBlock` | parent UUID, title, dry-run, verbose | inserts a block and verifies parent, owning page and stored content | `logseq.DB.insertBlock` | None |
 | `createEmbed` | parent UUID, target UUID, dry-run, verbose | inserts page/block linked views with derived refs; rejects self/ancestor targets; verifies UUID/link/parent/page; terse dry runs return a null UUID without inserting | `logseq.DB.createEmbed` | None |
 | `listEmbeds` | optional owning-page UUID, target UUID, limit (1-1000, default 100) | active embeds with target UUID/type/title, combined filters, returned count and truncation | `logseq.DB.listEmbeds` | None |
@@ -453,7 +450,7 @@ the full/terse response behavior. Batch writes remain non-atomic.
 | `updateBlock` | block UUID, title, dry-run, verbose | updates text on the same UUID and verifies placement/content | `logseq.DB.updateBlock` | None |
 | `splitBlock` | UUID, exactly one offset/delimiter | inserts ordered parts, verifies them, then truncates the original block | `logseq.DB.insertBlock` + `moveBlock` + `updateBlock` | None |
 | `moveBlock` | UUIDs, target, placement, verbose | moves before/after siblings, as first child or as last-child, including cross-parent moves; descendant targets are refused without mutation; verifies ownership/order | `logseq.DB.moveBlock` | None |
-| `moveBlocks` | UUID list, target, placement, rollback flag | duplicate UUIDs and parent/child overlap are refused without mutation; placement variants preserve input order; reports partial progress; rollback is best-effort, not atomic | repeated `logseq.DB.moveBlock` | rollback requires controlled fault injection, not live graph failures |
+| `moveBlocks` | UUID list, target, placement, rollback flag | duplicate UUIDs, parent/child overlap and all-or-nothing selections over 50 are refused without mutation; reports partial progress; rollback is best-effort, not atomic | repeated `logseq.DB.moveBlock` | rollback requires controlled fault injection, not live graph failures |
 | `migratePage` | source/target, substring, placement, dry-run | previews literal top-level matches without writing; moves preserve UUIDs/order and leave unselected source content in place; verifies both pages | `logseq.DB.moveBlock` via `moveBlocks` | None |
 | `removeBlock` | block UUID, verbose | removes a childless block or entire subtree, verifies all removed UUIDs are absent and preserves siblings; removing an embed UUID preserves its target; provides recovery inventory on errors | `logseq.DB.removeBlock` | None |
 | `creatTag` | title, options, verbose | creates a unique tag and verifies its generated identity and title | `logseq.DB.createTag` | None |
@@ -462,7 +459,7 @@ the full/terse response behavior. Batch writes remain non-atomic.
 | `removeTag` | target UUID, tag UUID, verbose | removes one tag relation while preserving other tags and page identity | `logseq.DB.removeBlockTag` | None |
 | `createProperty` | title, schema, options, verbose | creates a plugin property with a canonical ident; terse and verbose results include normalized_from when the stored title differs; native page-name rules apply | `logseq.DB.upsertProperty` | None |
 | `deleteProperty` | ident, value-loss acknowledgement | removes a definition and its value blocks after acknowledged value-loss checks | `logseq.DB.removeProperty` + `removeBlock` | None |
-| `addProperty` | target UUID, ident, value, options, verbose | assigns literal/reference values, preserves false values and verifies materialized values and many-value membership | `logseq.DB.upsertBlockProperty` | None |
+| `addProperty` | target UUID, ident, value, options, verbose | assigns literal/reference values, preserves false values and verifies materialized values; `options.reset` replaces many-value properties | `logseq.DB.upsertBlockProperty` | None |
 | `removeProperty` | target UUID, ident, verbose | removes only the target's value while preserving the definition | `logseq.DB.removeBlockProperty` | None |
 
 ## Explicit compatibility notes

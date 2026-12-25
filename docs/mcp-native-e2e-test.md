@@ -46,9 +46,7 @@ On fresh, approved run-owned fixtures:
   graph changes. Also check a title held by a run-owned tag.
 - Repeat the title checks with a case-variant of a live title. The required
   behavior is consistent unavailability and no-write conflict, not successful
-  creation of the existing page. Current exact-title preflight can report the
-  variant available and `createPage` can return the existing UUID as verified.
-  Preserve the original page and retain this failing case for regression testing.
+  creation of the existing page. Confirm the original page remains unchanged.
 - Delete a run-owned page. Its title, UUID and content remain intact; require
   `blocks_preserved: true`. `isTitleAvailable` reports `available: true`,
   `recycled: true`, and `planned_archives` when only recycled pages hold the title;

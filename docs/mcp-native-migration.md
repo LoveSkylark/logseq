@@ -34,16 +34,13 @@ Structured search behavior and remaining checks are described below and in
 the [tool map](mcp-native-tool-map.md).
 
 `isTitleAvailable` distinguishes free titles, live/non-page conflicts and
-reusable recycled-only titles using exact stored-title matching.
-`createPage` refuses exact-title conflicts without writing;
+reusable recycled-only titles using canonical page names and exact stored titles.
+`createPage` refuses live and non-page conflicts without writing;
 dry runs preview archives without changing holders. Reuse renames each recycled
 holder to `<original title> (<UUID>)`, preserves its UUID, recycled state and
 blocks, and creates a new live page with a new UUID.
 
-A case-variant title can bypass this exact-title preflight: `isTitleAvailable` can
-report an occupied variant as available, while `createPage` can resolve it to
-the existing page and return `verified: true` without creating anything.
-This is a collision-reporting defect, not successful creation of a new page.
+Case variants of a live page are unavailable and return a no-write conflict.
 
 `deletePage` counts built-in reference views separately from real references.
 Either side of an alias relation requires `acknowledge_alias_loss`; genuine
@@ -102,13 +99,15 @@ non-first siblings, and cross-parent moves. `child` inserts as the first child;
 placements without changing blocks, orders or timestamps.
 
 `moveBlocks` rejects duplicate UUIDs and parent/child overlap without mutation.
-Its placement variants preserve input order. `migratePage`
+An all-or-nothing selection over 50 blocks is also refused before writing;
+rollback after other failures remains best-effort. Its placement variants preserve input order. `migratePage`
 previews literal top-level matches without writing, then preserves selected
 UUIDs and order during the move while leaving unselected source content in place.
 
 `removeBlock` removes childless blocks or entire subtrees while preserving
 siblings; removing an embed does not remove its target subtree. `clearPage`
 removes outline blocks while preserving the page entity and verifies absence.
+It refuses to clear content containing protected property values.
 
 `renamePage` refuses title collisions and recycled pages without changes.
 `retitleOverDuplicate` parks an eligible empty page and preserves both UUIDs;
@@ -130,11 +129,7 @@ initializing a new session; do not automatically retry an ambiguous write.
 - `deleteTag` child-tag reparenting requires a suitable parent/child fixture.
   The current MCP toolset has no parent-tag setter, and the current tag UI has
   no Extends or parent control; `acknowledge_child_reparent` remains untested.
-- Same-case duplicate titles require a suitable fixture. Case-variant title
-  checks have collision-reporting defects: `isTitleAvailable` can report an
-  occupied variant as available, and `createPage` can return the existing UUID
-  as verified without creating a page. Exact-title preflight and native page
-  resolution disagree.
+- Same-case duplicate titles require a suitable fixture.
 - `repairLinks` refusal when a creation cap is too low remains untested.
 - Controlled rollback and other developer-only reliability fault-injection
   checks remain open. External-URL assets require a suitable registered fixture;

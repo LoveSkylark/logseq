@@ -1,10 +1,12 @@
 (ns logseq.api.db-based-test
   (:require [cljs.test :refer [async deftest is use-fixtures]]
             [clojure.string :as string]
+            [electron.mcp-compat :as mcp-compat]
             [frontend.db.conn :as conn]
             [frontend.handler.db-based.property :as db-property-handler]
             [frontend.state :as state]
             [frontend.test.helper :as test-helper]
+            [logseq.api.db :as api-db]
             [logseq.api.db-based :as db-based-api]
             [logseq.api.db-based.cli :as cli-api]
             [logseq.api.editor :as api-editor]
@@ -505,6 +507,89 @@
              (p/catch (fn [error]
                         (is false (str error))))
              (p/finally done))))
+
+(deftest mcp-case-variant-replace-import-refuses-existing-page
+  (test-helper/load-test-files
+   [{:page {:block/title "MCP Case Fixture"}
+     :blocks [{:block/title "Existing outline"}]}])
+  (let [calls (atom [])
+        api (fn [method args]
+              (swap! calls conj method)
+              (case method
+                "logseq.DB.getTitleHolders" (apply db-based-api/get-title-holders args)
+                "logseq.DB.datascriptQuery" (apply api-db/datascript_query args)
+                "logseq.DB.createPage" (apply api-editor/create_page args)
+                "logseq.DB.removeBlock" (apply api-editor/remove_block args)
+                "logseq.DB.insertBatchBlock" (apply api-editor/insert_batch_block args)))]
+    (async done
+      (-> (api-test/with-plugin-api
+            (fn []
+              (p/let [result (mcp-compat/import-page api #js {:target "MCP CASE FIXTURE"
+                                                              :markdown "- Replacement"
+                                                              :replace true})]
+                (is (= "conflict" (:status result)))
+                (is (false? (:created_page result)))
+                (is (some? (test-helper/find-block-by-content "Existing outline")))
+                (is (not-any? #{"logseq.DB.createPage" "logseq.DB.removeBlock"
+                                "logseq.DB.insertBatchBlock"} @calls)))))
+          (p/catch (fn [error] (is false (str error))))
+          (p/finally done)))))
+
+(deftest mcp-property-reset-replaces-values-through-native-api
+  (test-helper/load-test-files
+   [{:page {:block/title "MCP Reset Fixture"}
+     :blocks [{:block/title "MCP reset target"}]}])
+  (let [api (fn [method args]
+              (case method
+                "logseq.DB.datascriptQuery" (apply api-db/datascript_query args)
+                "logseq.DB.upsertBlockProperty" (apply api-editor/upsert_block_property args)))]
+    (async done
+      (-> (api-test/with-plugin-api
+            (fn []
+              (p/let [property (db-based-api/upsert-property "MCPReset" #js {:type "default" :cardinality "many"} nil)
+                      ident (:ident (api-test/js->clj-kw property))
+                      block (test-helper/find-block-by-content "MCP reset target")
+                      block-uuid (str (:block/uuid block))
+                      _ (api-editor/upsert_block_property block-uuid ident "alpha" nil)
+                      _ (api-editor/upsert_block_property block-uuid ident "beta" nil)
+                      result (mcp-compat/add-property api #js {:target_uuid block-uuid
+                                                              :property_ident ident :value "alpha"
+                                                              :options #js {:reset true}})
+                      current (test-helper/find-block-by-content "MCP reset target")
+                      stored (get current (keyword (subs ident 1)))]
+                (is (true? (:verified result)))
+                (is (= 1 (count stored)))
+                (is (= "alpha" (-> stored first :block/title))))))
+          (p/catch (fn [error] (is false (str error))))
+          (p/finally done)))))
+
+(deftest mcp-clear-page-preserves-native-property-values-under-content
+  (test-helper/load-test-files
+   [{:page {:block/title "MCP Clear Fixture"}
+     :blocks [{:block/title "MCP property owner"}]}])
+  (let [calls (atom [])
+        api (fn [method args]
+              (swap! calls conj method)
+              (case method
+                "logseq.DB.datascriptQuery" (apply api-db/datascript_query args)
+                "logseq.DB.removeBlock" (apply api-editor/remove_block args)))]
+    (async done
+      (-> (api-test/with-plugin-api
+            (fn []
+              (p/let [property (db-based-api/upsert-property "MCPClear" #js {:type "default"} nil)
+                      ident (:ident (api-test/js->clj-kw property))
+                      block (test-helper/find-block-by-content "MCP property owner")
+                      block-uuid (str (:block/uuid block))
+                      page (test-helper/find-page-by-title "MCP Clear Fixture")
+                      _ (api-editor/upsert_block_property block-uuid ident "Keep value" nil)
+                      result (mcp-compat/clear-page api #js {:page_uuid (str (:block/uuid page))})
+                      current (test-helper/find-block-by-content "MCP property owner")]
+                (is (false? (:verified result)))
+                (is (some? current))
+                (is (= "Keep value" (:block/title (get current (keyword (subs ident 1))))))
+                (is (not-any? #{"logseq.DB.removeBlock"} @calls)))))
+          (p/catch (fn [error] (is false (str error))))
+          (p/finally done)))))
 
 (deftest get-journal-candidates-api-returns-journal-day-entities
   (test-helper/load-test-files

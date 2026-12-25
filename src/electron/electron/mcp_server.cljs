@@ -327,7 +327,7 @@
    :createPage
    {:fn mcp-compat/create-page
     :config #js {:title "Create Page"
-                 :description "Create one uniquely titled page and verify it by UUID. If only recycled pages hold the title, rename them to '<original title> (<page UUID>)' while preserving their UUIDs, recycled state and block inventory, then create the new page. Live or non-page holders return a no-write conflict. Dry runs never rename; they return planned_archives for recycled-only holders, with archive collisions and block preservation checked at write time. Archive failures stop creation and report inspection guidance; successful renames appear in archived_pages."
+                 :description "Create one uniquely titled page and verify it by UUID. Preflight checks both the exact title and canonical case-insensitive name, including non-page holders. If only recycled pages hold the title, rename them to '<original title> (<page UUID>)' while preserving their UUIDs, recycled state and block inventory, then create the new page. Live or non-page holders return a no-write conflict. Dry runs never rename; they return planned_archives for recycled-only holders, with archive collisions and block preservation checked at write time. Archive failures stop creation and report inspection guidance; successful renames appear in archived_pages."
                  :inputSchema #js {:title (z/string)
                                    :dry_run (-> (z/boolean) .optional)
                                    :verbose (-> (z/boolean) .optional)}}}
@@ -393,7 +393,7 @@
    :moveBlocks
    {:fn mcp-compat/move-blocks
     :config #js {:title "Move Blocks"
-                 :description "Move up to 50 blocks sequentially in supplied order; stop on failed verification. Rollback cannot restore original positions."
+                 :description "Move up to 50 blocks sequentially in supplied order; stop on failed verification. all_or_nothing rejects selections over 50 before writing; rollback is best-effort and cannot restore original positions."
                  :inputSchema #js {:block_uuids (z/array (z/string)) :target_uuid (z/string)
                                    :placement (-> (z/enum #js ["child" "last-child" "before" "after"]) .optional)
                                    :all_or_nothing (-> (z/boolean) .optional)}}}
@@ -416,7 +416,7 @@
    :clearPage
    {:fn mcp-compat/clear-page
     :config #js {:title "Clear Page"
-                 :description "Clear content while preserving page metadata and property-value subtrees; refuses nested pages."
+                 :description "Clear content while preserving page metadata and property-value subtrees; refuses nested pages and content containing protected property values before writing."
                  :inputSchema #js {:page_uuid (z/string) :verbose (-> (z/boolean) .optional)}}}
    :retitleOverDuplicate
    {:fn mcp-compat/retitle-over-duplicate
@@ -518,7 +518,7 @@
    :addProperty
    {:fn mcp-compat/add-property
     :config #js {:title "Add Property"
-                 :description "Set a property value on a page or block, validating its namespace/type and verifying the stored value."
+                 :description "Set a property value on a page or block, validating its namespace/type and verifying the stored value. options.reset replaces existing values of a multi-value property."
                  :inputSchema #js {:target_uuid (z/string)
                                    :property_ident (z/string)
                                    :value (z/any)
@@ -573,7 +573,7 @@
    :isTitleAvailable
    {:fn mcp-compat/is-title-available
     :config #js {:title "Is Title Available"
-                 :description "Check whether a title is free or reusable by createPage. Titles held only by recycled pages return available=true, recycled=true and planned_archives, while held_by preserves their identities. Live or non-page holders remain unavailable. This tool writes nothing; archive collisions and block preservation are checked at write time."
+                 :description "Check whether a title is free or reusable by createPage, including canonical case-insensitive page-name collisions. Titles held only by recycled pages return available=true, recycled=true and planned_archives, while held_by preserves their identities. Live or non-page holders remain unavailable. This tool writes nothing; archive collisions and block preservation are checked at write time."
                  :inputSchema #js {:title (z/string)}}}
    :findDuplicateTitles
    {:fn mcp-compat/find-duplicate-titles
